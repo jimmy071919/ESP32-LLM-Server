@@ -170,7 +170,11 @@
                       <div class="message-avatar tool-avatar"><i class="el-icon-link"></i></div>
                       <div class="message-body source-summary">
                         <details>
-                          <summary>{{ message.resources.links.length ? `查詢來源 · ${message.resources.links.length}` : '查詢紀錄' }}</summary>
+                          <summary>查詢詳情與來源<span v-if="message.resources.links.length"> · {{ message.resources.links.length }} 個網頁來源</span></summary>
+                          <div class="query-detail">
+                            <time>{{ formatTime(message.createdAt) }}</time>
+                            <div v-for="(part, partIndex) in messageParts(message.content)" :key="`${part.type}-${partIndex}`" class="message-part" :class="partClass(part)">{{ part.text }}</div>
+                          </div>
                           <div v-if="message.resources.links.length" class="message-resources">
                             <a v-for="link in message.resources.links" :key="link.url" :href="link.url" target="_blank" rel="noopener noreferrer" class="inline-resource-card source-link">
                               <span class="inline-resource-icon source"><i class="el-icon-link"></i></span>
@@ -178,7 +182,13 @@
                               <i class="el-icon-top-right inline-resource-action"></i>
                             </a>
                           </div>
-                          <p v-else class="source-empty">這次沒有回傳可開啟的來源連結。</p>
+                          <p v-else class="source-empty">這筆紀錄沒有可開啟的網頁來源。</p>
+                          <div v-if="message.resources.files.length" class="message-resources query-files">
+                            <div v-for="file in message.resources.files" :key="file.url || file.localPath" class="inline-resource">
+                              <a v-if="file.url" :href="file.url" target="_blank" rel="noopener noreferrer" class="inline-resource-card">檔案：{{ file.label }}</a>
+                              <div v-else class="inline-resource-card local-file"><span class="inline-resource-name" :title="file.localPath">{{ file.label }}<small>本機路徑，尚無下載網址</small></span><button type="button" class="inline-resource-action" @click="copyPath(file.localPath)">複製路徑</button></div>
+                            </div>
+                          </div>
                         </details>
                       </div>
                     </template>
@@ -1424,6 +1434,8 @@ button.inline-resource-action { cursor: pointer; }
 .source-summary details { border: 1px solid #e8edf3; border-radius: 9px; background: #fbfcfe; }
 .source-summary summary { padding: 9px 12px; cursor: pointer; color: #55729e; }
 .source-summary .message-resources { padding: 0 9px 9px; }
+.query-detail { padding: 0 10px 10px; overflow-wrap: anywhere; color: #526078; font-size: 11px; line-height: 1.6; }
+.query-detail time { display: block; margin-bottom: 5px; color: #8a96a7; font-size: 10px; }
 .source-empty { margin: 0; padding: 0 12px 10px; color: #929cad; font-size: 10px; }
 .tool-avatar { color: #5779a9; }
 .typing-dots { display: inline-flex; gap: 3px; margin-left: 4px; vertical-align: middle; }

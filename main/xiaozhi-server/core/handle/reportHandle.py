@@ -11,13 +11,14 @@ TTS上报功能已集成到ConnectionHandler类中。
 
 import time
 import json
+import asyncio
 import opuslib_next
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from core.connection import ConnectionHandler
 
-from config.manage_api_client import report as manage_report
+from config.manage_api_client import report as manage_report, ManageApiClient
 
 TAG = __name__
 
@@ -54,6 +55,30 @@ async def report(conn: "ConnectionHandler", chat_type, text, audio_data, report_
         )
     except Exception as e:
         conn.logger.bind(tag=TAG).error(f"聊天记录上报失败: {e}")
+
+
+def report_query_details(conn: "ConnectionHandler", text):
+    """Wait for one manager response; acceptance is not proof of persistence."""
+    if not text or not conn.read_config_from_api or conn.need_bind or not conn.report_tts_enable or conn.chat_history_conf == 0:
+        return None
+
+    async def send():
+        instance = ManageApiClient._get_instance()
+        if instance is None:
+            return None
+        async with instance._build_client() as client:
+            return await instance._async_request(client, "POST", "/agent/chat-history/report", json={
+                "macAddress": conn.device_id, "sessionId": conn.session_id,
+                "chatType": 2, "content": text, "audioBase64": None,
+                "reportTime": int(time.time() * 1000),
+            })
+
+    try:
+        # One attempt: retrying an ambiguous timeout can duplicate the record.
+        return asyncio.run(asyncio.wait_for(send(), timeout=10)) is True
+    except Exception:
+        conn.logger.bind(tag=TAG).warning("查詢詳情上報失敗或逾時，無法確認保存")
+        return False
 
 
 def pcm_to_wav(conn: "ConnectionHandler", pcm_data):

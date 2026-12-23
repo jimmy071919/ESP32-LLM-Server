@@ -8,6 +8,9 @@ from config.logger import setup_logging
 from core.utils.util import get_local_ip, validate_mcp_endpoint
 from core.http_server import SimpleHttpServer
 from core.websocket_server import WebSocketServer
+from core.connection import initialize_cached_local_asr
+import os
+import json
 from core.utils.util import check_ffmpeg_installed
 from core.utils.gc_manager import get_gc_manager
 
@@ -43,6 +46,20 @@ async def monitor_stdin():
         await ainput()  # 异步等待输入，消费回车
 
 
+async def warm_local_asr():
+    """Load the configured local ASR once without blocking server startup."""
+    settings = os.environ.get("XIAOZHI_PRELOAD_ASR")
+    if not settings:
+        return
+    try:
+        config = {"selected_module": {"ASR": "preload"},
+                  "ASR": {"preload": json.loads(settings)}}
+        await asyncio.to_thread(initialize_cached_local_asr, config)
+        logger.bind(tag=TAG).info("本地ASR模型预载完成，将保持在内存中")
+    except Exception:
+        logger.bind(tag=TAG).exception("本地ASR模型预载失败，设备连接时将重试")
+
+
 async def main():
     check_ffmpeg_installed()
     config = await load_config()
@@ -71,6 +88,7 @@ async def main():
     # 启动 WebSocket 服务器
     ws_server = WebSocketServer(config)
     ws_task = asyncio.create_task(ws_server.start())
+    asyncio.create_task(warm_local_asr())
     # 启动 Simple http 服务器
     ota_server = SimpleHttpServer(config)
     ota_task = asyncio.create_task(ota_server.start())

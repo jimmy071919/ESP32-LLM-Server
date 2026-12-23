@@ -3,6 +3,22 @@
 # 升級前請先閱讀 docs/migration/runbook.md（資料庫備份、密碼、連接埠與回退步驟）。
 
 services:
+  xiaozhi-tw-tts:
+    image: xiaozhi-tw-tts:1.0.0
+    build:
+      context: ../../../xiaozhi-tw-tts
+      dockerfile: Dockerfile
+    container_name: xiaozhi-tw-tts
+    restart: always
+    expose:
+      - "5000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
   # Server模块
   xiaozhi-esp32-server:
     image: xiaozhi-server-sv:no-device-speak-20261123
@@ -11,7 +27,10 @@ services:
       dockerfile: Dockerfile-server-deps
     container_name: xiaozhi-esp32-server
     depends_on:
-      - xiaozhi-esp32-server-redis
+      xiaozhi-esp32-server-redis:
+        condition: service_started
+      xiaozhi-tw-tts:
+        condition: service_healthy
     restart: always
     networks:
       - default
@@ -26,15 +45,21 @@ services:
     environment:
       - TZ=Asia/Taipei
       - REMINDER_DEVICE_MAC=7c:e8:b1:e4:79:fc
-      - REMINDER_AUDIO_BASE_URL=https://aiot.snab.win
+      - REMINDER_AUDIO_BASE_URL=http://192.168.0.106:8002
+      # 預載目前裝置使用的本機語音辨識模型，與管理後台設定一致。
+      - 'XIAOZHI_PRELOAD_ASR={"type":"fun_local","language":"auto","model_dir":"models/SenseVoiceSmall","output_dir":"tmp/"}'
     volumes:
       # 配置文件目录
       - ./data:/opt/xiaozhi-esp32-server/data
       # 模型文件挂接（FunASR/SenseVoice；改用 GroqASR/OpenaiASR 且無角色使用 FunASR 後可移除）
       - ./models/SenseVoiceSmall/model.pt:/opt/xiaozhi-esp32-server/models/SenseVoiceSmall/model.pt
-      # 原始碼已由 Dockerfile-server-deps 打包進映像，不再逐檔掛載覆寫。
-      # 提示詞保留唯讀掛載，方便不重建映像即可調整。
+      # 此部署使用唯讀覆寫；connection 的相依模組須與其一起更新。
       - ./agent-base-prompt.txt:/opt/xiaozhi-esp32-server/agent-base-prompt.txt:ro
+      - ./app.py:/opt/xiaozhi-esp32-server/app.py:ro
+      - ./core/connection.py:/opt/xiaozhi-esp32-server/core/connection.py:ro
+      - ./core/handle/reportHandle.py:/opt/xiaozhi-esp32-server/core/handle/reportHandle.py:ro
+      - ./core/handle/receiveAudioHandle.py:/opt/xiaozhi-esp32-server/core/handle/receiveAudioHandle.py:ro
+      - ./core/handle/textHandler/listenMessageHandler.py:/opt/xiaozhi-esp32-server/core/handle/textHandler/listenMessageHandler.py:ro
       - ./core/http_server.py:/opt/xiaozhi-esp32-server/core/http_server.py:ro
       - ./core/websocket_server.py:/opt/xiaozhi-esp32-server/core/websocket_server.py:ro
       - ./core/reminders.py:/opt/xiaozhi-esp32-server/core/reminders.py:ro

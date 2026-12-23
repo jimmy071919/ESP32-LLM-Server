@@ -27,7 +27,7 @@ from core.utils.modules_initialize import (
     initialize_tts,
     initialize_asr,
 )
-from core.handle.reportHandle import report, enqueue_tool_report
+from core.handle.reportHandle import report, enqueue_tool_report, report_query_details
 from core.providers.tts.default import DefaultTTS
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from core.utils.dialogue import Message, Dialogue, prepare_web_chat_dialogue
@@ -48,6 +48,22 @@ from core.utils import textUtils
 
 
 TAG = __name__
+
+# ponytail: cache one local model; replace it when its configuration changes.
+_local_asr_lock = threading.Lock()
+_local_asr_cache = None
+
+def initialize_cached_local_asr(config):
+    global _local_asr_cache
+    name = config["selected_module"]["ASR"]
+    settings = config["ASR"][name]
+    if settings.get("type", name) != "fun_local":
+        return initialize_asr(config)
+    key = json.dumps([settings, config.get("delete_audio", True)], sort_keys=True)
+    with _local_asr_lock:
+        if _local_asr_cache is None or _local_asr_cache[0] != key:
+            _local_asr_cache = (key, initialize_asr(config))
+        return _local_asr_cache[1]
 
 auto_import_modules("plugins_func.functions")
 
@@ -808,7 +824,7 @@ class ConnectionHandler:
         else:
             # 如果公共ASR是远程服务，则初始化一个新实例
             # 因为远程ASR，涉及到websocket连接和接收线程，需要每个连接一个实例
-            asr = initialize_asr(self.config)
+            asr = initialize_cached_local_asr(self.config)
 
         return asr
 
@@ -890,6 +906,8 @@ class ConnectionHandler:
             self.config["selected_module"]["ASR"] = private_config["selected_module"][
                 "ASR"
             ]
+            # Do not reuse a different shared ASR; initialize it after TTS is ready.
+            self._asr = None
         if private_config.get("TTS", None) is not None:
             init_tts = True
             self.config["TTS"] = private_config["TTS"]
@@ -983,7 +1001,7 @@ class ConnectionHandler:
                 self.logger,
                 module_config,
                 init_vad,
-                init_asr,
+                False,
                 init_llm,
                 init_tts,
                 init_memory,
@@ -1131,8 +1149,16 @@ class ConnectionHandler:
             self.logger.bind(tag=TAG).warning(f"自動取得裝置定位失敗: {e}")
         return query
 
-    def chat(self, query, depth=0):
-        # 保存当前任务的sentence_id到局部变量，避免被新任务覆盖
+    def chat(self, query, depth=0, detailed_query=False):
+        # Detect explicit lookup requests before the provider can stream any text.
+        # Hermes may execute its own tools inside a single OpenAI API call.
+        if depth == 0 and not self.web_chat_mode and isinstance(query, str):
+            detailed_query = detailed_query or bool(re.search(
+                r"查|搜(?:尋|寻|索|一下|一搜)|"
+                r"(?:幫我|帮我|請|请).{0,6}(?:找|看).{0,8}(?:資料|资料|資訊|资讯|新聞|新闻|網|网)|"
+                r"上網|上网|聯網|联网|(?:search|look up|google|browse)\b",
+                query, re.IGNORECASE,
+            ))
         current_sentence_id = None
 
         if query is not None:
@@ -1183,7 +1209,7 @@ class ConnectionHandler:
             functions = list(self.func_handler.get_functions())
             # 仅在第一层调用时注入 direct_answer 虚拟工具
             # 递归调用（depth>0）不注入，避免模型在生成文本回复时再次调 direct_answer 导致循环
-            if functions is not None and depth == 0:
+            if functions is not None and depth == 0 and not detailed_query:
                 functions.append(DIRECT_ANSWER_TOOL)
 
         response_message = []
@@ -1231,6 +1257,12 @@ class ConnectionHandler:
                 memory_str, self.config.get("voiceprint", {}), speaker_for_system
             )
             llm_options = {}
+            if detailed_query and not self.web_chat_mode:
+                llm_dialogue = [dict(message) for message in llm_dialogue]
+                llm_dialogue.append({"role": "user", "content": (
+                    "請先使用可用的網路查詢工具，再以繁體中文詳細回答並列出實際來源標題及網址；"
+                    "資料不足或查詢失敗時如實說明，不要編造。"
+                )})
             if self.web_chat_mode:
                 llm_name = self.config.get("selected_module", {}).get("LLM")
                 llm_type = (
@@ -1258,6 +1290,16 @@ class ConnectionHandler:
             self.logger.bind(tag=TAG).error(f"LLM 处理出错 {query}: {e}")
             progress_stop.set()
             progress_thread.join(timeout=1)
+            if detailed_query and not self.web_chat_mode:
+                self.tts.tts_text_queue.put(TTSMessageDTO(
+                    sentence_id=current_sentence_id, sentence_type=SentenceType.MIDDLE,
+                    content_type=ContentType.TEXT, content_detail="查詢失敗，請稍後再試。",
+                ))
+                if depth == 0:
+                    self.tts.tts_text_queue.put(TTSMessageDTO(
+                        sentence_id=current_sentence_id, sentence_type=SentenceType.LAST,
+                        content_type=ContentType.ACTION,
+                    ))
             return None
 
         # 处理流式响应
@@ -1292,7 +1334,7 @@ class ConnectionHandler:
                     # 使用安全缓冲区，防止 JSON 闭合符号泄漏到 TTS
                     _DA_STREAM_BUFFER = 5
                     for tc in tool_calls_list:
-                        if tc["name"] == "direct_answer" and tc.get("arguments"):
+                        if not detailed_query and tc["name"] == "direct_answer" and tc.get("arguments"):
                             da_text = self._extract_direct_answer_response(tc["arguments"])
                             sent_len = tc.get("_da_sent", 0)
                             if da_text and len(da_text) > sent_len:
@@ -1326,14 +1368,15 @@ class ConnectionHandler:
                 if content is not None and len(content) > 0:
                     if not tool_call_flag:
                         response_message.append(content)
-                        self.tts.tts_text_queue.put(
-                            TTSMessageDTO(
-                                sentence_id=current_sentence_id,
-                                sentence_type=SentenceType.MIDDLE,
-                                content_type=ContentType.TEXT,
-                                content_detail=content,
+                        if not detailed_query or self.web_chat_mode:
+                            self.tts.tts_text_queue.put(
+                                TTSMessageDTO(
+                                    sentence_id=current_sentence_id,
+                                    sentence_type=SentenceType.MIDDLE,
+                                    content_type=ContentType.TEXT,
+                                    content_detail=content,
+                                )
                             )
-                        )
         except Exception as e:
             self.logger.bind(tag=TAG).error(f"LLM stream processing error: {e}")
             self.tts.tts_text_queue.put(
@@ -1397,6 +1440,9 @@ class ConnectionHandler:
                     )
                     for tc in direct_answer_calls:
                         da_response = self._extract_direct_answer_response(tc.get("arguments", "{}"))
+                        if da_response and detailed_query and not self.web_chat_mode:
+                            response_message.append(self._clean_response_garbage(da_response))
+                            continue
                         if da_response:
                             # 刷新流式缓冲区中未发送的部分
                             sent_len = tc.get("_da_sent", 0)
@@ -1417,7 +1463,7 @@ class ConnectionHandler:
                             self.tts.store_tts_text(current_sentence_id, da_response)
                             self.dialogue.put(Message(role="assistant", content=da_response))
 
-                    if not real_tool_calls:
+                    if not real_tool_calls and not (detailed_query and response_message):
                         if depth == 0:
                             self.tts.tts_text_queue.put(
                                 TTSMessageDTO(
@@ -1439,8 +1485,11 @@ class ConnectionHandler:
                 streamed_text = ""
                 if len(response_message) > 0:
                     streamed_text = "".join(response_message)
-                    self.tts.store_tts_text(current_sentence_id, streamed_text)
-                    self.dialogue.put(Message(role="assistant", content=streamed_text))
+                    if not detailed_query or self.web_chat_mode:
+                        self.tts.store_tts_text(current_sentence_id, streamed_text)
+                        self.dialogue.put(Message(role="assistant", content=streamed_text))
+                    else:
+                        streamed_text = ""
                 response_message.clear()
 
                 # 收集所有工具调用的 Future
@@ -1521,12 +1570,29 @@ class ConnectionHandler:
 
                 # 统一处理工具调用结果
                 if tool_results:
-                    self._handle_function_result(tool_results, depth=depth, streamed_text=streamed_text)
+                    self._handle_function_result(tool_results, depth=depth, streamed_text=streamed_text, detailed_query=detailed_query)
+
+        # Empty or interrupted streams cannot be reported as successful queries.
+        if detailed_query and not self.web_chat_mode and not self.client_abort and not response_message and not tool_call_flag:
+            self.tts.tts_text_queue.put(TTSMessageDTO(
+                sentence_id=current_sentence_id, sentence_type=SentenceType.MIDDLE,
+                content_type=ContentType.TEXT, content_detail="沒有收到查詢回覆，請稍後再試。",
+            ))
 
         # 存储对话内容
         if len(response_message) > 0:
             text_buff = "".join(response_message)
-            self.tts.store_tts_text(current_sentence_id, text_buff)
+            if detailed_query and not self.web_chat_mode and not self.client_abort:
+                accepted = report_query_details(self, text_buff)
+                spoken = ("查詢回覆已上報，請到小智後台查看；若看不到，請確認紀錄設定。" if accepted is True
+                          else "已產生查詢回覆，但上報失敗或未啟用，無法確認文字紀錄是否保存。")
+                self.tts.tts_text_queue.put(TTSMessageDTO(
+                    sentence_id=current_sentence_id, sentence_type=SentenceType.MIDDLE,
+                    content_type=ContentType.TEXT, content_detail=spoken,
+                ))
+                self.tts.store_tts_text(current_sentence_id, spoken)
+            else:
+                self.tts.store_tts_text(current_sentence_id, text_buff)
             self.dialogue.put(Message(role="assistant", content=text_buff))
 
         if depth == 0:
@@ -1546,7 +1612,7 @@ class ConnectionHandler:
 
         return True
 
-    def _handle_function_result(self, tool_results, depth, streamed_text=""):
+    def _handle_function_result(self, tool_results, depth, streamed_text="", detailed_query=False):
         need_llm_tools = []
         record_tools = []
 
@@ -1561,6 +1627,12 @@ class ConnectionHandler:
                     self.logger.bind(tag=TAG).debug(
                         f"Skipping duplicate TTS for tool {tool_call_data['name']}, already streamed"
                     )
+                elif detailed_query and not self.web_chat_mode:
+                    accepted = report_query_details(self, text)
+                    spoken = ("查詢回覆已上報，請到小智後台查看；若看不到，請確認紀錄設定。" if accepted is True
+                              else "查詢工具已回覆，但上報失敗或未啟用，無法確認文字紀錄是否保存。")
+                    self.tts.tts_one_sentence(self, ContentType.TEXT, content_detail=spoken)
+                    self.tts.store_tts_text(self.sentence_id, spoken)
                 else:
                     self.tts.tts_one_sentence(self, ContentType.TEXT, content_detail=text)
                     self.tts.store_tts_text(self.sentence_id, text)
@@ -1661,7 +1733,12 @@ class ConnectionHandler:
                 )
             )
             self.last_activity_time = time.time() * 1000
-            self.chat(None, depth=depth + 1)
+            search_succeeded = any(
+                call.get("name") == "web_search"
+                and re.search(r"https?://[^\s]+", str(result.result or ""))
+                for result, call in need_llm_tools
+            )
+            self.chat(None, depth=depth + 1, detailed_query=detailed_query or bool(search_succeeded))
 
     def _report_worker(self):
         """聊天记录上报工作线程"""
